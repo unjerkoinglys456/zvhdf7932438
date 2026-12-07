@@ -1,0 +1,15 @@
+name = "page-watcher"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+
+[triggers]
+crons = ["*/5 * * * *"]   # check every 5 minutes
+
+[vars]
+DISCORD_APP_ID = "1579292089005637755"
+DISCORD_PUBLIC_KEY = "32910488e8ed8eab9dcc175e4a2aeec3a6d136d5751f3d4d9a96f23c39b25f47"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "page-watcher"
+database_id = "e5ad9b28-c3c8-4ff3-aa56-8cc3b79c9e5d"
