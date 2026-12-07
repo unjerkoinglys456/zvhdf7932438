@@ -350,7 +350,10 @@ async function detectShop(url) {
 }
 
 const money = (v) => (typeof v === 'number' ? `$${v.toLocaleString('en-US')}` : String(v));
-const escapeMd = (s) => String(s).replace(/([\\*_~`|[\]()>#-])/g, '\\$1');
+// Escapes only the characters that change formatting in plain Discord text.
+const escapeMd = (s) => String(s).replace(/([\\*_~`|])/g, '\\$1');
+// Names go in `code` style: Discord shows * and _ there as-is, with no escaping needed.
+const code = (s) => '`' + String(s).replace(/`/g, 'ˋ') + '`';
 
 /** Joins lines into one embed field value (max 1024 chars), ending with "... and N more" when cut. */
 function fieldLines(lines) {
@@ -385,22 +388,22 @@ function shopAlert(url, oldJson, newJson) {
   const banner = before.banner !== after.banner ? after.banner : null;
   if (!added.length && !sold.length && !changed.length && !banner) return null;
 
-  const link = (p) => `[${escapeMd(p[1])}](${origin}/products/${p[0]})`;
+  const view = (p) => `[view](${origin}/products/${p[0]})`;
   const priceChange = ({ now, was }) => {
-    let s = `${link(now)}`;
+    let s = code(now[1]);
     if (was[3] !== now[3]) {
       const pct = typeof was[3] === 'number' && was[3] > 0 ? Math.round(((now[3] - was[3]) / was[3]) * 100) : null;
       s += ` ${money(was[3])} → **${money(now[3])}**${pct !== null ? ` (${pct > 0 ? '+' : ''}${pct}%)` : ''}`;
     }
     if (was[2] !== now[2]) s += ` · ${escapeMd(was[2])} → **${escapeMd(now[2])}**`;
-    return s;
+    return `${s} · ${view(now)}`;
   };
 
   const fields = [];
   if (banner) fields.push({ name: '📢 New announcement', value: escapeMd(banner).slice(0, 1000) });
-  if (added.length) fields.push({ name: `🆕 New / restocked (${added.length})`, value: fieldLines(added.map((p) => `${link(p)} · ${money(p[3])} · ${escapeMd(p[2])}`)) });
+  if (added.length) fields.push({ name: `🆕 New / restocked (${added.length})`, value: fieldLines(added.map((p) => `${code(p[1])} · ${money(p[3])} · ${escapeMd(p[2])} · ${view(p)}`)) });
   if (changed.length) fields.push({ name: `🏷️ Price / category changes (${changed.length})`, value: fieldLines(changed.map(priceChange)) });
-  if (sold.length) fields.push({ name: `💸 Sold / removed (${sold.length})`, value: fieldLines(sold.map((p) => `${escapeMd(p[1])} · ${money(p[3])} · ${escapeMd(p[2])}`)) });
+  if (sold.length) fields.push({ name: `💸 Sold / removed (${sold.length})`, value: fieldLines(sold.map((p) => `${code(p[1])} · ${money(p[3])} · ${escapeMd(p[2])}`)) });
 
   const counts = [
     added.length && `${added.length} new`,
