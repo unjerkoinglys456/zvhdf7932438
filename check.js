@@ -6,7 +6,6 @@
  * Environment variables (set as GitHub repository secrets):
  *   DISCORD_TOKEN       - your bot token
  *   DISCORD_CHANNEL_ID  - channel to post alerts in
- *   DISCORD_USER_ID     - (optional) your user ID, to get pinged
  *
  * Without DISCORD_TOKEN it runs in test mode and prints alerts instead.
  */
@@ -15,7 +14,7 @@ import fs from 'node:fs';
 import * as cheerio from 'cheerio';
 import { diffLines, createTwoFilesPatch } from 'diff';
 
-const { DISCORD_TOKEN, DISCORD_CHANNEL_ID, DISCORD_USER_ID } = process.env;
+const { DISCORD_TOKEN, DISCORD_CHANNEL_ID } = process.env;
 const PAGES_FILE = 'pages.json';
 const STATE_FILE = 'state.json';
 const USER_AGENT = 'Mozilla/5.0 (compatible; PageWatcherBot/1.0)';
@@ -92,7 +91,7 @@ async function postToDiscord({ content, embed, fileName, fileText }) {
     console.log('[test mode] would post:', JSON.stringify({ content, embed }, null, 2));
     return;
   }
-  const payload = { content, embeds: embed ? [embed] : [], allowed_mentions: { users: DISCORD_USER_ID ? [DISCORD_USER_ID] : [] } };
+  const payload = { content, embeds: embed ? [embed] : [], allowed_mentions: { parse: ['everyone'] } };
   const form = new FormData();
   if (fileText) {
     payload.attachments = [{ id: 0, filename: fileName }];
@@ -108,7 +107,7 @@ async function postToDiscord({ content, embed, fileName, fileText }) {
   if (!res.ok) throw new Error(`Discord API ${res.status}: ${await res.text()}`);
 }
 
-const ping = () => (DISCORD_USER_ID ? `<@${DISCORD_USER_ID}> ` : '');
+const ping = () => '@everyone ';
 
 // ------------------------------------------------------------------- main ---
 

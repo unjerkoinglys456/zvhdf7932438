@@ -31,7 +31,6 @@ jobs:
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
-          DISCORD_USER_ID: ${{ secrets.DISCORD_USER_ID }}
 
       - name: Save state
         if: always()
