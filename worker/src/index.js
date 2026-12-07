@@ -1,14 +1,15 @@
 /**
  * Page watcher - Cloudflare Worker
  * --------------------------------
- *  - Every 5 minutes (cron) it checks every watched link and posts any
- *    changes to that link's Discord channel, pinging @everyone:
+ *  - Each watched link is checked on its own interval (1-10 min, default 5) and any
+ *    changes are posted to that link's Discord channel, pinging @everyone:
  *      - pastebins / pages: added and removed lines
  *      - shops (sites like genshin.vc that list products with a search API):
  *        new listings, sold listings, price/category changes and banner changes
  *  - It also answers the bot's slash commands:
- *      /watch url [channel]   start watching a link (pastebin links are converted to /raw/, shops are detected)
+ *      /watch url [channel] [interval]  start watching a link (pastebin links are converted to /raw/, shops are detected)
  *      /unwatch url           stop watching a link
+ *      /interval url minutes  set how often a link is checked (1-10, e.g. 2.5)
  *      /list                  show watched links and their channels
  *      /check                 check everything right now
  *
@@ -26,6 +27,12 @@ const MAX_SLOTS = 20;
 const SLOT_COST = { text: 1, shop: 4 };
 const SHOP_MAX_PAGES = 15;   // 100 listings per page
 const slotsUsed = (rows) => rows.reduce((sum, r) => sum + (SLOT_COST[r.kind] ?? 1), 0);
+
+// Check intervals: 1-10 minutes in 30-second steps. Default 5 minutes.
+const DEFAULT_INTERVAL_SEC = 300;
+const intervalFromMinutes = (minutes) => Math.min(600, Math.max(60, Math.round(Number(minutes) * 2) * 30));
+const formatInterval = (sec) => `${sec / 60} min`;
+const nowSec = () => Math.floor(Date.now() / 1000);
 
 // Discord interaction / response types
 const PING = 1, COMMAND = 2, AUTOCOMPLETE = 4;
@@ -48,8 +55,15 @@ export default {
     return new Response('unsupported interaction', { status: 400 });
   },
 
-  async scheduled(_event, env, ctx) {
-    ctx.waitUntil(checkAll(env));
+  // Cron fires every minute. Each run checks whatever is due now and again 30 seconds
+  // later, so intervals can be set in 30-second steps (1, 1.5, 2, 2.5 ... 10 minutes).
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil((async () => {
+      await checkDue(env);
+      const wait = event.scheduledTime + 30_000 - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      await checkDue(env);
+    })());
   },
 };
 
@@ -125,14 +139,25 @@ async function handleCommand(interaction, env, ctx) {
     }
 
     case 'list': {
-      const { results } = await env.DB.prepare('SELECT url, kind, channel_id, last_checked, errors FROM pages ORDER BY added_at').all();
+      const { results } = await env.DB.prepare('SELECT url, kind, channel_id, interval_sec, last_checked, errors FROM pages ORDER BY added_at').all();
       if (!results.length) return reply('Not watching anything yet. Use `/watch` to add a link.');
       const lines = results.map((r) => `${r.kind === 'shop' ? '🛒' : '📄'} <${r.url}> → <#${r.channel_id}>` +
+        ` · every ${formatInterval(r.interval_sec)}` +
         (r.last_checked ? ` · checked <t:${r.last_checked}:R>` : ' · not checked yet') +
         (r.errors ? ` · ⚠️ failing (${r.errors}x)` : ''));
       const header = `**Watching ${results.length} link(s)**, using ${slotsUsed(results)}/${MAX_SLOTS} slots ` +
-        `(a shop uses ${SLOT_COST.shop}). Checked every 5 minutes.`;
+        `(a shop uses ${SLOT_COST.shop}). Change timing with \`/interval\`.`;
       return reply(`${header}\n${lines.join('\n')}`.slice(0, 2000));
+    }
+
+    case 'interval': {
+      const sec = intervalFromMinutes(opts.minutes);
+      let url;
+      try { url = normalizeUrl(opts.url); } catch (err) { return reply(`❌ ${err.message}`, true); }
+      const { meta } = await env.DB.prepare('UPDATE pages SET interval_sec = ? WHERE url = ?').bind(sec, url).run();
+      if (!meta.changes) return reply("That link isn't being watched. Pick one from the list that appears as you type.", true);
+      const rounded = sec !== Number(opts.minutes) * 60 ? ` (rounded to the nearest 30 seconds; the range is 1-10 minutes)` : '';
+      return reply(`⏱️ <${url}> is now checked every **${formatInterval(sec)}**${rounded}.`);
     }
 
     case 'check':
@@ -151,6 +176,7 @@ async function handleCommand(interaction, env, ctx) {
 async function watch(interaction, opts, env) {
   let url = normalizeUrl(opts.url);
   const channelId = opts.channel ?? interaction.channel_id;
+  const interval = opts.interval != null ? intervalFromMinutes(opts.interval) : null;  // null = keep current / default
 
   // Shops (product list + search API) get their own listing-by-listing tracking.
   let kind = 'text';
@@ -171,7 +197,7 @@ async function watch(interaction, opts, env) {
     throw new Error(`Couldn't read <${url}>: ${err.message}`);
   }
 
-  const { results: others } = await env.DB.prepare('SELECT url, kind, channel_id FROM pages').all();
+  const { results: others } = await env.DB.prepare('SELECT url, kind, channel_id, interval_sec FROM pages').all();
   const existing = others.find((r) => r.url === url);
   const used = slotsUsed(others.filter((r) => r.url !== url));
   if (used + SLOT_COST[kind] > MAX_SLOTS) {
@@ -187,16 +213,19 @@ async function watch(interaction, opts, env) {
   });
 
   await env.DB.prepare(
-    `INSERT INTO pages (url, kind, channel_id, text, errors) VALUES (?, ?, ?, ?, 0)
-     ON CONFLICT(url) DO UPDATE SET kind = excluded.kind, channel_id = excluded.channel_id, text = excluded.text, errors = 0`,
-  ).bind(url, kind, channelId, snapshot).run();
+    `INSERT INTO pages (url, kind, channel_id, text, errors, interval_sec, last_checked) VALUES (?, ?, ?, ?, 0, COALESCE(?, ${DEFAULT_INTERVAL_SEC}), ?)
+     ON CONFLICT(url) DO UPDATE SET kind = excluded.kind, channel_id = excluded.channel_id, text = excluded.text, errors = 0,
+       last_checked = excluded.last_checked, interval_sec = COALESCE(?, pages.interval_sec)`,
+  ).bind(url, kind, channelId, snapshot, interval, nowSec(), interval).run();
 
   const moved = existing && existing.channel_id !== channelId ? ` (moved from <#${existing.channel_id}>)` : '';
   const alias = kind === 'shop' && new URL(url).host !== new URL(normalizeUrl(opts.url)).host
     ? ` (<${normalizeUrl(opts.url)}> is the same shop, so it's watched under its main address)` : '';
   const kindNote = kind === 'shop'
     ? ' Detected a shop: you\'ll get alerts for new listings, sold listings, price changes and banner changes.' : '';
-  await followup(interaction, env, `✅ Watching <${url}>${alias}. Alerts go to <#${channelId}>${moved}.${kindNote}`);
+  const every = formatInterval(interval ?? existing?.interval_sec ?? DEFAULT_INTERVAL_SEC);
+  await followup(interaction, env,
+    `✅ Watching <${url}>${alias}, checked every **${every}**. Alerts go to <#${channelId}>${moved}.${kindNote}`);
 }
 
 async function autocomplete(interaction, env) {
@@ -443,27 +472,42 @@ function codeBlock(lines, prefix) {
 
 // ---------------------------------------------------------------- checker ---
 
+/** Checks every link whose interval has passed (5 s of slack absorbs timing jitter). */
+async function checkDue(env) {
+  const now = nowSec();
+  const { results } = await env.DB.prepare(
+    'SELECT url, kind, channel_id, text, errors FROM pages WHERE last_checked IS NULL OR last_checked + interval_sec - 5 <= ?',
+  ).bind(now).all();
+  return checkMany(env, results, now);
+}
+
+/** Checks everything right now (used by /check). */
 async function checkAll(env) {
   const { results } = await env.DB.prepare('SELECT url, kind, channel_id, text, errors FROM pages').all();
+  return checkMany(env, results, nowSec());
+}
+
+async function checkMany(env, pages, now) {
   let changed = 0;
-  for (const page of results) {
+  for (const page of pages) {
     try {
-      if (await checkOne(env, page)) changed++;
+      if (await checkOne(env, page, now)) changed++;
     } catch (err) {
       console.error(`[check failed] ${page.url}: ${err.message}`);
     }
   }
-  return { total: results.length, changed };
+  return { total: pages.length, changed };
 }
 
 /** Check one link. Returns true if it changed (and an alert was posted). */
-async function checkOne(env, page) {
+async function checkOne(env, page, now) {
   let newText;
   try {
     newText = page.kind === 'shop' ? await fetchShop(new URL(page.url).origin) : await fetchText(page.url);
   } catch (err) {
     const errors = page.errors + 1;
-    await env.DB.prepare('UPDATE pages SET errors = ? WHERE url = ?').bind(errors, page.url).run();
+    // Failed checks also count as "checked", so a broken site is retried on its normal interval, not every 30 s.
+    await env.DB.prepare('UPDATE pages SET errors = ?, last_checked = ? WHERE url = ?').bind(errors, now, page.url).run();
     console.error(`[error] ${page.url}: ${err.message} (failure #${errors})`);
     if (errors === 3) {  // warn once after repeated failures
       await postMessage(env, page.channel_id, {
@@ -474,8 +518,7 @@ async function checkOne(env, page) {
     return false;
   }
 
-  await env.DB.prepare("UPDATE pages SET errors = 0, last_checked = CAST(strftime('%s','now') AS INTEGER) WHERE url = ?")
-    .bind(page.url).run();
+  await env.DB.prepare('UPDATE pages SET errors = 0, last_checked = ? WHERE url = ?').bind(now, page.url).run();
   if (newText === page.text) return false;
 
   // Save the new text only if nobody else (e.g. /check running at the same time) already did,
