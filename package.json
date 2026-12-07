@@ -1,0 +1,14 @@
+{
+  "name": "page-watcher-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "check.js",
+  "scripts": {
+    "start": "node check.js"
+  },
+  "dependencies": {
+    "cheerio": "^1.2.0",
+    "diff": "^9.0.0"
+  }
+}
