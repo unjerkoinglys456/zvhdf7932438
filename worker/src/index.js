@@ -2,9 +2,12 @@
  * Page watcher - Cloudflare Worker
  * --------------------------------
  *  - Every 5 minutes (cron) it checks every watched link and posts any
- *    added/removed lines to that link's Discord channel, pinging @everyone.
+ *    changes to that link's Discord channel, pinging @everyone:
+ *      - pastebins / pages: added and removed lines
+ *      - shops (sites like genshin.vc that list products with a search API):
+ *        new listings, sold listings, price/category changes and banner changes
  *  - It also answers the bot's slash commands:
- *      /watch url [channel]   start watching a link (pastebin links are converted to /raw/ automatically)
+ *      /watch url [channel]   start watching a link (pastebin links are converted to /raw/, shops are detected)
  *      /unwatch url           stop watching a link
  *      /list                  show watched links and their channels
  *      /check                 check everything right now
@@ -17,7 +20,12 @@ import { diffLines, createTwoFilesPatch } from 'diff';
 
 const API = 'https://discord.com/api/v10';
 const USER_AGENT = 'Mozilla/5.0 (compatible; PageWatcherBot/1.0)';
-const MAX_PAGES = 20;  // keeps each check within the Workers free plan limits
+// The Workers free plan allows ~50 outgoing requests per check. A paste needs ~2
+// (read it, post an alert); a shop needs ~8 (homepage + up to 6 search pages + alert).
+const MAX_SLOTS = 20;
+const SLOT_COST = { text: 1, shop: 4 };
+const SHOP_MAX_PAGES = 15;   // 100 listings per page
+const slotsUsed = (rows) => rows.reduce((sum, r) => sum + (SLOT_COST[r.kind] ?? 1), 0);
 
 // Discord interaction / response types
 const PING = 1, COMMAND = 2, AUTOCOMPLETE = 4;
@@ -117,12 +125,14 @@ async function handleCommand(interaction, env, ctx) {
     }
 
     case 'list': {
-      const { results } = await env.DB.prepare('SELECT url, channel_id, last_checked, errors FROM pages ORDER BY added_at').all();
+      const { results } = await env.DB.prepare('SELECT url, kind, channel_id, last_checked, errors FROM pages ORDER BY added_at').all();
       if (!results.length) return reply('Not watching anything yet. Use `/watch` to add a link.');
-      const lines = results.map((r) => `• <${r.url}> → <#${r.channel_id}>` +
+      const lines = results.map((r) => `${r.kind === 'shop' ? '🛒' : '📄'} <${r.url}> → <#${r.channel_id}>` +
         (r.last_checked ? ` · checked <t:${r.last_checked}:R>` : ' · not checked yet') +
         (r.errors ? ` · ⚠️ failing (${r.errors}x)` : ''));
-      return reply(`**Watching ${results.length}/${MAX_PAGES} links** (checked every 5 minutes)\n${lines.join('\n')}`.slice(0, 2000));
+      const header = `**Watching ${results.length} link(s)**, using ${slotsUsed(results)}/${MAX_SLOTS} slots ` +
+        `(a shop uses ${SLOT_COST.shop}). Checked every 5 minutes.`;
+      return reply(`${header}\n${lines.join('\n')}`.slice(0, 2000));
     }
 
     case 'check':
@@ -139,36 +149,54 @@ async function handleCommand(interaction, env, ctx) {
 }
 
 async function watch(interaction, opts, env) {
-  const url = normalizeUrl(opts.url);
+  let url = normalizeUrl(opts.url);
   const channelId = opts.channel ?? interaction.channel_id;
 
-  const existing = await env.DB.prepare('SELECT channel_id FROM pages WHERE url = ?').bind(url).first();
-  if (!existing) {
-    const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM pages').first('n');
-    if (count >= MAX_PAGES) throw new Error(`Already watching ${MAX_PAGES} links (the limit). Use \`/unwatch\` to remove one first.`);
-  }
-
-  let text;
+  // Shops (product list + search API) get their own listing-by-listing tracking.
+  let kind = 'text';
+  let snapshot;
+  let summary;
   try {
-    text = await fetchText(url);
+    const shop = await detectShop(url);
+    if (shop) {
+      kind = 'shop';
+      url = shop.url;
+      snapshot = shop.snapshot;
+      summary = `${JSON.parse(snapshot).products.length} listings`;
+    } else {
+      snapshot = await fetchText(url);
+      summary = `${snapshot ? snapshot.split('\n').length : 0} lines`;
+    }
   } catch (err) {
     throw new Error(`Couldn't read <${url}>: ${err.message}`);
   }
-  const lineCount = text ? text.split('\n').length : 0;
+
+  const { results: others } = await env.DB.prepare('SELECT url, kind, channel_id FROM pages').all();
+  const existing = others.find((r) => r.url === url);
+  const used = slotsUsed(others.filter((r) => r.url !== url));
+  if (used + SLOT_COST[kind] > MAX_SLOTS) {
+    throw new Error(`Not enough room: ${used}/${MAX_SLOTS} slots are used and this ${kind === 'shop' ? 'shop' : 'link'} needs ` +
+      `${SLOT_COST[kind]}. Use \`/unwatch\` to remove something first.`);
+  }
 
   // Posting here first also proves the bot is allowed to use that channel.
+  const what = kind === 'shop' ? 'shop' : 'link';
   await postMessage(env, channelId, {
-    content: `👀 Now watching <${url}>. Changes will be posted here. (${lineCount} lines captured)`,
+    content: `👀 Now watching the ${what} <${url}>. Changes will be posted here. (${summary} captured)`,
     allowed_mentions: { parse: [] },
   });
 
   await env.DB.prepare(
-    `INSERT INTO pages (url, channel_id, text, errors) VALUES (?, ?, ?, 0)
-     ON CONFLICT(url) DO UPDATE SET channel_id = excluded.channel_id, text = excluded.text, errors = 0`,
-  ).bind(url, channelId, text).run();
+    `INSERT INTO pages (url, kind, channel_id, text, errors) VALUES (?, ?, ?, ?, 0)
+     ON CONFLICT(url) DO UPDATE SET kind = excluded.kind, channel_id = excluded.channel_id, text = excluded.text, errors = 0`,
+  ).bind(url, kind, channelId, snapshot).run();
 
   const moved = existing && existing.channel_id !== channelId ? ` (moved from <#${existing.channel_id}>)` : '';
-  await followup(interaction, env, `✅ Watching <${url}>. Alerts go to <#${channelId}>${moved}.`);
+  const alias = kind === 'shop' && new URL(url).host !== new URL(normalizeUrl(opts.url)).host
+    ? ` (<${normalizeUrl(opts.url)}> is the same shop, so it's watched under its main address)` : '';
+  const kindNote = kind === 'shop'
+    ? ' Detected a shop: you\'ll get alerts for new listings, sold listings, price changes and banner changes.' : '';
+  await followup(interaction, env, `✅ Watching <${url}>${alias}. Alerts go to <#${channelId}>${moved}.${kindNote}`);
 }
 
 async function autocomplete(interaction, env) {
@@ -220,6 +248,173 @@ function htmlToText(html) {
     .join('\n');
 }
 
+// ------------------------------------------------------------------ shops ---
+
+/** Pulls the page data a Next.js site embeds in <script id="__NEXT_DATA__">. */
+function nextData(html) {
+  const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+  if (!m) return null;
+  try { return JSON.parse(m[1]); } catch { return null; }
+}
+
+async function fetchShopHome(origin) {
+  const res = await fetch(`${origin}/`, { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(20_000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const props = nextData(await res.text())?.props?.pageProps;
+  if (!Array.isArray(props?.products) || !Array.isArray(props?.productTypes)) return null;
+  return props;
+}
+
+/**
+ * Reads every listing of a shop and returns a compact snapshot as a JSON string:
+ * {"banner": "...", "products": [[id, name, category, price], ...]} sorted by id,
+ * so two snapshots of an unchanged shop are identical strings.
+ */
+async function fetchShop(origin) {
+  const props = await fetchShopHome(origin);
+  if (!props) throw new Error("the shop page no longer has its product list (the site may have changed)");
+
+  const products = new Map();
+  let cursor;
+  for (let page = 0; ; page++) {
+    if (page === SHOP_MAX_PAGES) throw new Error(`the shop has more than ${SHOP_MAX_PAGES * 100} listings, more than the bot can read`);
+    const res = await fetch(`${origin}/api/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
+      body: JSON.stringify({ cursor, skip: cursor ? 1 : 0, query: '', types: [], sort: 'new' }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) throw new Error(`the shop's search returned HTTP ${res.status}`);
+    const batch = await res.json();
+    if (!Array.isArray(batch)) throw new Error("the shop's search returned something unexpected");
+    for (const p of batch) products.set(p.id, [p.id, p.publicName ?? p.censoredName ?? '?', p.type ?? '', p.price]);
+    if (batch.length < 100) break;  // last page
+    cursor = batch[batch.length - 1].id;
+  }
+  if (products.size === 0) throw new Error('the shop returned no listings at all (probably a temporary glitch)');
+
+  const sorted = [...products.values()].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  return JSON.stringify({ banner: props.environment?.campaign ?? null, products: sorted });
+}
+
+/**
+ * If the link is a shop, returns { url, snapshot } using the shop's main address
+ * (so genshin.social and genshin.vc count as the same shop). Otherwise null.
+ */
+async function detectShop(url) {
+  if (/(^|\.)pastebin\.com$/i.test(new URL(url).hostname)) return null;
+  const origin = new URL(url).origin;
+  let props;
+  try { props = await fetchShopHome(origin); } catch { return null; }
+  if (!props) return null;
+
+  // Prefer the address the shop says is its main one, if it really serves the same shop.
+  let main = origin;
+  const base = props.environment?.baseUrl;
+  if (base) {
+    try {
+      const candidate = `https://${new URL(base).host}`;
+      if (candidate !== origin && await fetchShopHome(candidate)) main = candidate;
+    } catch { /* keep the address we were given */ }
+  }
+  return { url: `${main}/`, snapshot: await fetchShop(main) };
+}
+
+const money = (v) => (typeof v === 'number' ? `$${v.toLocaleString('en-US')}` : String(v));
+const escapeMd = (s) => String(s).replace(/([\\*_~`|[\]()>#-])/g, '\\$1');
+
+/** Joins lines into one embed field value (max 1024 chars), ending with "... and N more" when cut. */
+function fieldLines(lines) {
+  const out = [];
+  let total = 0;
+  for (const line of lines) {
+    if (total + line.length + 1 > 990) {
+      out.push(`… and ${lines.length - out.length} more (see attached file)`);
+      break;
+    }
+    out.push(line);
+    total += line.length + 1;
+  }
+  return out.join('\n');
+}
+
+/** Compares two shop snapshots and builds the Discord alert, or returns null if nothing worth reporting changed. */
+function shopAlert(url, oldJson, newJson) {
+  const before = JSON.parse(oldJson);
+  const after = JSON.parse(newJson);
+  const origin = new URL(url).origin;
+  const host = new URL(url).host;
+  const oldById = new Map(before.products.map((p) => [p[0], p]));
+  const newById = new Map(after.products.map((p) => [p[0], p]));
+  const byPrice = (a, b) => (b[3] ?? 0) - (a[3] ?? 0);
+
+  const added = after.products.filter((p) => !oldById.has(p[0])).sort(byPrice);
+  const sold = before.products.filter((p) => !newById.has(p[0])).sort(byPrice);
+  const changed = after.products
+    .filter((p) => oldById.has(p[0]) && (oldById.get(p[0])[3] !== p[3] || oldById.get(p[0])[2] !== p[2]))
+    .map((p) => ({ now: p, was: oldById.get(p[0]) }));
+  const banner = before.banner !== after.banner ? after.banner : null;
+  if (!added.length && !sold.length && !changed.length && !banner) return null;
+
+  const link = (p) => `[${escapeMd(p[1])}](${origin}/products/${p[0]})`;
+  const priceChange = ({ now, was }) => {
+    let s = `${link(now)}`;
+    if (was[3] !== now[3]) {
+      const pct = typeof was[3] === 'number' && was[3] > 0 ? Math.round(((now[3] - was[3]) / was[3]) * 100) : null;
+      s += ` ${money(was[3])} → **${money(now[3])}**${pct !== null ? ` (${pct > 0 ? '+' : ''}${pct}%)` : ''}`;
+    }
+    if (was[2] !== now[2]) s += ` · ${escapeMd(was[2])} → **${escapeMd(now[2])}**`;
+    return s;
+  };
+
+  const fields = [];
+  if (banner) fields.push({ name: '📢 New announcement', value: escapeMd(banner).slice(0, 1000) });
+  if (added.length) fields.push({ name: `🆕 New / restocked (${added.length})`, value: fieldLines(added.map((p) => `${link(p)} · ${money(p[3])} · ${escapeMd(p[2])}`)) });
+  if (changed.length) fields.push({ name: `🏷️ Price / category changes (${changed.length})`, value: fieldLines(changed.map(priceChange)) });
+  if (sold.length) fields.push({ name: `💸 Sold / removed (${sold.length})`, value: fieldLines(sold.map((p) => `${escapeMd(p[1])} · ${money(p[3])} · ${escapeMd(p[2])}`)) });
+
+  const counts = [
+    added.length && `${added.length} new`,
+    sold.length && `${sold.length} sold`,
+    changed.length && `${changed.length} price change${changed.length > 1 ? 's' : ''}`,
+    banner && 'new announcement',
+  ].filter(Boolean).join(' · ');
+
+  const plain = (p) => `${p[1]}  ${money(p[3])}  ${p[2]}  ${origin}/products/${p[0]}`;
+  const file = [
+    `${host} changes, ${new Date().toISOString()}`,
+    banner && `\nNEW ANNOUNCEMENT\n${banner}`,
+    added.length && `\nNEW / RESTOCKED (${added.length})\n${added.map(plain).join('\n')}`,
+    changed.length && `\nPRICE / CATEGORY CHANGES (${changed.length})\n${changed.map(({ now, was }) =>
+      `${now[1]}  ${money(was[3])} -> ${money(now[3])}  ${was[2]} -> ${now[2]}  ${origin}/products/${now[0]}`).join('\n')}`,
+    sold.length && `\nSOLD / REMOVED (${sold.length})\n${sold.map((p) => `${p[1]}  ${money(p[3])}  ${p[2]}`).join('\n')}`,
+  ].filter(Boolean).join('\n');
+
+  return {
+    payload: {
+      content: `@everyone 🛒 **${host}**: ${counts}`,
+      allowed_mentions: { parse: ['everyone'] },
+      embeds: [{ title: `🛒 Shop update: ${host}`, url, color: 0x57b759, timestamp: new Date().toISOString(), fields }],
+    },
+    file: { name: 'shop-changes.txt', text: file },
+  };
+}
+
+function textAlert(url, oldText, newText) {
+  const { removed, added } = diffText(oldText, newText);
+  const fields = [];
+  if (added.length) fields.push({ name: `Added (${added.length} lines)`, value: codeBlock(added, '+') });
+  if (removed.length) fields.push({ name: `Removed (${removed.length} lines)`, value: codeBlock(removed, '-') });
+  return {
+    payload: {
+      content: "@everyone 🔔 A page you're watching changed",
+      allowed_mentions: { parse: ['everyone'] },
+      embeds: [{ title: '🔔 Page changed', url, description: url, color: 0xf39c12, timestamp: new Date().toISOString(), fields }],
+    },
+    file: { name: 'changes.diff', text: createTwoFilesPatch('before', 'after', oldText + '\n', newText + '\n') },
+  };
+}
+
 function diffText(oldText, newText) {
   const removed = [];
   const added = [];
@@ -249,7 +444,7 @@ function codeBlock(lines, prefix) {
 // ---------------------------------------------------------------- checker ---
 
 async function checkAll(env) {
-  const { results } = await env.DB.prepare('SELECT url, channel_id, text, errors FROM pages').all();
+  const { results } = await env.DB.prepare('SELECT url, kind, channel_id, text, errors FROM pages').all();
   let changed = 0;
   for (const page of results) {
     try {
@@ -265,7 +460,7 @@ async function checkAll(env) {
 async function checkOne(env, page) {
   let newText;
   try {
-    newText = await fetchText(page.url);
+    newText = page.kind === 'shop' ? await fetchShop(new URL(page.url).origin) : await fetchText(page.url);
   } catch (err) {
     const errors = page.errors + 1;
     await env.DB.prepare('UPDATE pages SET errors = ? WHERE url = ?').bind(errors, page.url).run();
@@ -288,28 +483,13 @@ async function checkOne(env, page) {
   const { meta } = await env.DB.prepare('UPDATE pages SET text = ? WHERE url = ? AND text IS ?')
     .bind(newText, page.url, page.text).run();
   if (!meta.changes) return false;
+  if (page.text == null) return false;  // nothing to compare against yet
 
-  const { removed, added } = diffText(page.text ?? '', newText);
-  const fields = [];
-  if (added.length) fields.push({ name: `Added (${added.length} lines)`, value: codeBlock(added, '+') });
-  if (removed.length) fields.push({ name: `Removed (${removed.length} lines)`, value: codeBlock(removed, '-') });
+  const alert = page.kind === 'shop' ? shopAlert(page.url, page.text, newText) : textAlert(page.url, page.text, newText);
+  if (!alert) return false;  // nothing we report on changed
 
   try {
-    await postMessage(env, page.channel_id, {
-      content: "@everyone 🔔 A page you're watching changed",
-      allowed_mentions: { parse: ['everyone'] },
-      embeds: [{
-        title: '🔔 Page changed',
-        url: page.url,
-        description: page.url,
-        color: 0xf39c12,
-        timestamp: new Date().toISOString(),
-        fields,
-      }],
-    }, {
-      name: 'changes.diff',
-      text: createTwoFilesPatch('before', 'after', (page.text ?? '') + '\n', newText + '\n'),
-    });
+    await postMessage(env, page.channel_id, alert.payload, alert.file);
   } catch (err) {
     // Alert didn't go out: put the old text back so the next check tries again.
     await env.DB.prepare('UPDATE pages SET text = ? WHERE url = ? AND text IS ?').bind(page.text, page.url, newText).run();

@@ -1,5 +1,6 @@
 CREATE TABLE IF NOT EXISTS pages (
   url        TEXT PRIMARY KEY,
+  kind       TEXT NOT NULL DEFAULT 'text',   -- 'text' (pastebin/page) or 'shop'
   channel_id TEXT NOT NULL,
   text       TEXT,
   errors     INTEGER NOT NULL DEFAULT 0,
