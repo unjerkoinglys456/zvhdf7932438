@@ -117,9 +117,11 @@ async function handleCommand(interaction, env, ctx) {
     }
 
     case 'list': {
-      const { results } = await env.DB.prepare('SELECT url, channel_id FROM pages ORDER BY added_at').all();
+      const { results } = await env.DB.prepare('SELECT url, channel_id, last_checked, errors FROM pages ORDER BY added_at').all();
       if (!results.length) return reply('Not watching anything yet. Use `/watch` to add a link.');
-      const lines = results.map((r) => `• <${r.url}> → <#${r.channel_id}>`);
+      const lines = results.map((r) => `• <${r.url}> → <#${r.channel_id}>` +
+        (r.last_checked ? ` · checked <t:${r.last_checked}:R>` : ' · not checked yet') +
+        (r.errors ? ` · ⚠️ failing (${r.errors}x)` : ''));
       return reply(`**Watching ${results.length}/${MAX_PAGES} links** (checked every 5 minutes)\n${lines.join('\n')}`.slice(0, 2000));
     }
 
@@ -277,7 +279,8 @@ async function checkOne(env, page) {
     return false;
   }
 
-  if (page.errors) await env.DB.prepare('UPDATE pages SET errors = 0 WHERE url = ?').bind(page.url).run();
+  await env.DB.prepare("UPDATE pages SET errors = 0, last_checked = CAST(strftime('%s','now') AS INTEGER) WHERE url = ?")
+    .bind(page.url).run();
   if (newText === page.text) return false;
 
   // Save the new text only if nobody else (e.g. /check running at the same time) already did,
